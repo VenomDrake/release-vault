@@ -1024,6 +1024,15 @@ async def build_dashboard_message(client: httpx.AsyncClient) -> tuple[str, Dict[
         f"{tr('send_link_hint', lang)}"
     )
 
+    alerts = ov.get("unreachable_alerts") or []
+    if alerts:
+        alert_lines = ["\n\n⚠️ <b>Repository non raggiungibili / rimosse da GitHub:</b>"]
+        for a in alerts[:6]:
+            st_icon = "❌ Rimossa" if a.get("upstream_status") == "removed" else "⚠️ Irraggiungibile"
+            alert_lines.append(f"• <code>{html.escape(a['full_name'])}</code> ({st_icon})")
+        alert_lines.append("<i>Vuoi bloccarle (richiesta password per modifiche/eliminazione)?</i>")
+        text += "\n".join(alert_lines)
+
     cat_buttons = [
         {"text": f"📁 {c}", "callback_data": f"cat:{c[:24]}"}
         for c in cats[:10]
@@ -1039,8 +1048,18 @@ async def build_dashboard_message(client: httpx.AsyncClient) -> tuple[str, Dict[
             {"text": tr("btn_check_now", lang), "callback_data": "action:sync_all"},
         ]
     )
+    for a in alerts[:4]:
+        short_n = a["full_name"][:22]
+        rows.append(
+            [
+                {"text": f"🔒 Blocca {short_n}", "callback_data": f"lock_repo:{a['id']}"},
+                {"text": "🔕 Ignora", "callback_data": f"dismiss_alert:{a['id']}"},
+            ]
+        )
+    trash_count = ov.get("trash_count", 0)
     rows.append(
         [
+            {"text": f"🗑️ Cestino ({trash_count})", "callback_data": "trash:list"},
             {"text": tr("btn_refresh", lang), "callback_data": "action:dashboard"},
             {"text": tr("btn_language", lang), "callback_data": "action:language"},
         ]
@@ -1183,6 +1202,49 @@ async def handle_callback_query(client: httpx.AsyncClient, cb: Dict[str, Any]) -
     if data == "action:dashboard":
         text, markup = await build_dashboard_message(client)
         await edit_msg(client, chat_id, message_id, text, markup)
+
+    elif data.startswith("lock_repo:"):
+        rid = int(data.split(":", 1)[1])
+        resp = await client.post(f"{VAULT_API_BASE}/api/repos/{rid}/lock", headers=INTERNAL_HEADERS, timeout=10.0)
+        if resp.status_code == 200:
+            text, markup = await build_dashboard_message(client)
+            await edit_msg(client, chat_id, message_id, "🔒 <b>Repository bloccata con successo!</b> Ora è richiesta la password utente per modificarla o eliminarla.\n\n" + text, markup)
+        else:
+            await edit_msg(client, chat_id, message_id, "❌ Errore durante il blocco della repository.", {"inline_keyboard": [[{"text": "🏠 Dashboard", "callback_data": "action:dashboard"}]]})
+
+    elif data.startswith("dismiss_alert:"):
+        rid = int(data.split(":", 1)[1])
+        await client.post(f"{VAULT_API_BASE}/api/repos/{rid}/dismiss-alert", headers=INTERNAL_HEADERS, timeout=10.0)
+        text, markup = await build_dashboard_message(client)
+        await edit_msg(client, chat_id, message_id, "🔕 <i>Avviso ignorato.</i>\n\n" + text, markup)
+
+    elif data == "trash:list":
+        t_resp = await client.get(f"{VAULT_API_BASE}/api/trash", headers=INTERNAL_HEADERS, timeout=10.0)
+        items = t_resp.json() if t_resp.status_code == 200 else []
+        if not items:
+            t_text = "🗑️ <b>Cestino vuoto</b>\n\nLe repository eliminate restano nel cestino per 30 giorni prima della rimozione definitiva."
+            t_rows = [[{"text": "🏠 Dashboard", "callback_data": "action:dashboard"}]]
+        else:
+            lines = ["🗑️ <b>Cestino</b> <i>(eliminazione automatica dopo 30 giorni)</i>\n"]
+            t_rows = []
+            for it in items[:10]:
+                days = it.get("days_remaining", 30)
+                sz = format_bytes(it.get("repo_total_size", 0))
+                lines.append(f"• <code>{html.escape(it['full_name'])}</code> — {sz} (⏳ {days}g rimasti)")
+                t_rows.append([{"text": f"♻️ Ripristina {it['full_name'][:24]}", "callback_data": f"trash:restore:{it['id']}"}])
+            lines.append("\n<i>Per eliminare definitivamente una repo dal cestino (con password), usa il pannello web.</i>")
+            t_text = "\n".join(lines)
+            t_rows.append([{"text": "🏠 Dashboard", "callback_data": "action:dashboard"}])
+        await edit_msg(client, chat_id, message_id, t_text, {"inline_keyboard": t_rows})
+
+    elif data.startswith("trash:restore:"):
+        rid = int(data.split(":", 2)[2])
+        r_resp = await client.post(f"{VAULT_API_BASE}/api/trash/{rid}/restore", headers=INTERNAL_HEADERS, timeout=10.0)
+        if r_resp.status_code == 200:
+            text, markup = await build_dashboard_message(client)
+            await edit_msg(client, chat_id, message_id, "♻️ <b>Repository ripristinata dal cestino!</b>\n\n" + text, markup)
+        else:
+            await edit_msg(client, chat_id, message_id, "❌ Impossibile ripristinare la repository.", {"inline_keyboard": [[{"text": "🗑️ Cestino", "callback_data": "trash:list"}]]})
 
     elif data == "action:language":
         text, markup = build_language_picker_view()

@@ -199,6 +199,11 @@
               <span data-i18n="tabActivity">Download & Log</span>
               <span id="nav-queue-badge" class="hidden px-1.5 py-0.5 text-[10px] leading-none font-mono bg-indigo-500/20 text-indigo-300 rounded-full">0</span>
             </button>
+            <button onclick="switchTab('trash')" id="tab-btn-trash"
+              class="h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 transition text-slate-400 hover:text-white">
+              <span>🗑️ Cestino</span>
+              <span id="nav-trash-badge" class="hidden px-1.5 py-0.5 text-[10px] rounded-full bg-rose-500/20 text-rose-300 font-semibold">0</span>
+            </button>
             <button onclick="switchTab('settings')" id="tab-btn-settings" data-i18n="tabSettings" class="h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center justify-center transition">
               Impostazioni
             </button>
@@ -282,6 +287,7 @@
         <button onclick="switchTab('repos')" data-i18n="tabRepos" class="flex-1 py-1.5 px-2.5 text-xs font-medium rounded-lg text-center text-slate-300 whitespace-nowrap">Repository</button>
         <button onclick="switchTab('feed')" data-i18n="tabFeed" class="flex-1 py-1.5 px-2.5 text-xs font-medium rounded-lg text-center text-slate-300 whitespace-nowrap">Storico & Feed Globale</button>
         <button onclick="switchTab('activity')" data-i18n="tabActivity" class="flex-1 py-1.5 px-2.5 text-xs font-medium rounded-lg text-center text-slate-300 whitespace-nowrap">Download & Log</button>
+        <button onclick="switchTab('trash')" class="flex-1 py-1.5 px-2.5 text-xs font-medium rounded-lg text-center text-slate-300 whitespace-nowrap">🗑️ Cestino</button>
         <button onclick="switchTab('settings')" data-i18n="tabSettings" class="flex-1 py-1.5 px-2.5 text-xs font-medium rounded-lg text-center text-slate-300 whitespace-nowrap">Impostazioni</button>
       </div>
     </header>
@@ -458,6 +464,11 @@
                 </svg>
                 <span data-i18n="btnCheckReleases">Controlla Release</span>
               </button>
+              <button id="btn-detail-lock" onclick="toggleLockCurrentRepo()"
+                class="h-9 px-3 rounded-xl bg-slate-800 hover:bg-indigo-500/20 text-xs font-medium text-slate-200 border border-slate-700 hover:border-indigo-500/40 transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0">
+                <span id="detail-lock-icon">🔓</span>
+                <span id="detail-lock-label">Blocca</span>
+              </button>
               <button id="btn-detail-edit" onclick="openEditRepoModal()" data-i18n="btnEditOptions"
                 class="h-9 px-3 rounded-xl bg-bg-950 hover:bg-slate-800 text-xs font-medium text-slate-300 border border-slate-800 transition inline-flex items-center justify-center whitespace-nowrap shrink-0">
                 Modifica Opzioni
@@ -546,6 +557,23 @@
       </div>
 
       <!-- TAB 4: SETTINGS -->
+      <!-- VIEW: TRASH (CESTINO) -->
+      <div id="view-trash" class="hidden space-y-4">
+        <div class="bg-bg-900 border border-slate-800/80 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <h2 class="text-lg font-bold text-white flex items-center gap-2">🗑️ Cestino Repository</h2>
+            <p class="text-xs text-slate-400 mt-1">
+              Le repository eliminate restano qui per <b>30 giorni</b> con tutti i loro file intatti. Puoi ripristinarle in qualsiasi momento; trascorsi 30 giorni verranno eliminate definitivamente in automatico.
+            </p>
+          </div>
+          <button onclick="emptyTrash()" id="btn-empty-trash"
+            class="h-9 px-3.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-xs font-semibold text-rose-300 transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0">
+            💀 Svuota Cestino (Password)
+          </button>
+        </div>
+        <div id="trash-list" class="space-y-3"></div>
+      </div>
+
       <div id="view-settings" class="hidden space-y-6 max-w-4xl mx-auto">
         <!-- GitHub API Token & Polling -->
         <div class="bg-bg-900 border border-slate-800/80 rounded-2xl p-6 space-y-4">
@@ -1250,6 +1278,57 @@
     </div>
   </div>
 
+  
+  <!-- MODAL: PASSWORD PROMPT -->
+  <div id="modal-password-prompt" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-bg-900 border border-slate-700/80 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <h3 id="pwd-modal-title" class="text-base font-bold text-white flex items-center gap-2">🔒 Conferma Password Utente</h3>
+          <p id="pwd-modal-desc" class="text-xs text-slate-400 mt-1">Inserisci la password del tuo account per continuare.</p>
+        </div>
+        <button onclick="resolvePasswordPrompt(null)" class="text-slate-400 hover:text-white text-lg leading-none">&times;</button>
+      </div>
+      <form id="form-password-prompt" class="space-y-4">
+        <input id="pwd-modal-input" type="password" required autocomplete="current-password"
+          placeholder="Password utente..."
+          class="w-full px-3.5 py-2.5 rounded-xl bg-bg-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-indigo-500" />
+        <div class="flex justify-end gap-2">
+          <button type="button" onclick="resolvePasswordPrompt(null)"
+            class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition">Annulla</button>
+          <button type="submit"
+            class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white transition">Conferma</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: UNREACHABLE / REMOVED GITHUB REPOS ALERTS -->
+  <div id="modal-unreachable-alerts" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-bg-900 border border-amber-500/40 rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 max-h-[85vh] flex flex-col">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <h3 class="text-base font-bold text-amber-300 flex items-center gap-2">⚠️ Repository rimosse o non raggiungibili su GitHub</h3>
+          <p class="text-xs text-slate-300 mt-1">
+            Le seguenti repository non sono più raggiungibili o sono state rimosse da GitHub. Vuoi <b>bloccarle</b> così che per modificarle o eliminarle sia sempre richiesta la tua password utente?
+          </p>
+        </div>
+        <button onclick="closeUnreachableAlertsModal()" class="text-slate-400 hover:text-white text-lg leading-none">&times;</button>
+      </div>
+      <div id="unreachable-alerts-list" class="space-y-2.5 overflow-y-auto pr-1 flex-1"></div>
+      <div class="flex items-center justify-between pt-2 border-t border-slate-800">
+        <button onclick="lockAllUnreachableAlerts()"
+          class="px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-semibold text-amber-200 transition">
+          🔒 Blocca Tutte
+        </button>
+        <button onclick="closeUnreachableAlertsModal()"
+          class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition">
+          Chiudi
+        </button>
+      </div>
+    </div>
+  </div>
+
   <script>
     // --- APPLICATION STATE ---
     let currentTab = 'repos';
@@ -1426,7 +1505,7 @@
     // --- NAVIGATION ---
     function switchTab(tab) {
       currentTab = tab;
-      ['repos', 'feed', 'activity', 'settings'].forEach(t => {
+      ['repos', 'feed', 'activity', 'trash', 'settings'].forEach(t => {
         const view = document.getElementById(`view-${t}`);
         const btn = document.getElementById(`tab-btn-${t}`);
         if (t === tab) {
@@ -1444,6 +1523,8 @@
         loadGlobalFeed();
       } else if (tab === 'activity') {
         refreshOverview();
+      } else if (tab === 'trash') {
+        loadTrash();
       } else if (tab === 'settings') {
         loadSettings();
       }
@@ -1472,6 +1553,13 @@
     async function refreshOverview() {
       const data = await apiFetch('/api/overview');
       updateGlobalPauseUI(data.global_paused);
+      const trashBadge = document.getElementById('nav-trash-badge');
+      if (trashBadge) {
+        const tc = data.trash_count || 0;
+        trashBadge.textContent = tc;
+        trashBadge.classList.toggle('hidden', tc === 0);
+      }
+      handleUnreachableAlerts(data.unreachable_alerts || []);
       if (data.ssh) updateSshUI(data.ssh);
       document.getElementById('stat-repos').textContent = data.repositories_count;
       document.getElementById('stat-releases').textContent = `${data.completed_releases} / ${data.total_releases}`;
@@ -1885,6 +1973,7 @@
     // --- REPOSITORY DETAIL VIEW (VERSIONS + PATCH NOTES + ASSETS) ---
     async function openRepoDetail(repoId, silent = false) {
       const data = await apiFetch(`/api/repos/${repoId}/releases`);
+      if (data && data.repository) updateDetailLockUI(!!data.repository.locked);
       data.is_detached = false;
       currentRepoDetail = data;
 
@@ -2404,6 +2493,11 @@
     document.getElementById('form-edit-repo').addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!currentRepoDetail) return;
+      let pwd = null;
+      if (currentRepoDetail.repository.locked) {
+        pwd = await promptUserPassword('🔒 Repository Bloccata', `Inserisci la password utente per modificare ${currentRepoDetail.repository.full_name}.`);
+        if (pwd === null) return;
+      }
       try {
         await apiFetch(`/api/repos/${currentRepoDetail.repository.id}`, {
           method: 'PUT',
@@ -2414,6 +2508,7 @@
             include_prereleases: document.getElementById('edit-repo-prerelease').checked,
             download_source: document.getElementById('edit-repo-source').checked,
             only_latest: document.getElementById('edit-repo-only-latest').checked,
+            password: pwd,
           })
         });
         closeEditRepoModal();
@@ -2503,9 +2598,16 @@
       if (!currentRepoDetail || currentRepoDetail.is_detached) return;
       const repoId = currentRepoDetail.repository.id;
       const name = currentRepoDetail.repository.full_name;
+      const isLocked = !!currentRepoDetail.repository.locked;
       closePurgeDataModal();
+      let headers = {};
+      if (isLocked) {
+        const pwd = await promptUserPassword('🔒 Repository Bloccata', `Inserisci la password utente per eliminare i dati di ${name}.`);
+        if (pwd === null) return;
+        headers['X-Vault-Password'] = pwd;
+      }
       try {
-        await apiFetch(`/api/repos/${repoId}/purge-data?resync=${resync ? 'true' : 'false'}`, { method: 'POST' });
+        await apiFetch(`/api/repos/${repoId}/purge-data?resync=${resync ? 'true' : 'false'}`, { method: 'POST', headers });
         if (resync) {
           showToast(`🧹 Dati di ${name} eliminati! Riavvio download con le opzioni attuali...`, 'success');
         } else {
@@ -2547,16 +2649,19 @@
       if (!currentRepoDetail || currentRepoDetail.is_detached) return;
       const repoId = currentRepoDetail.repository.id;
       const name = currentRepoDetail.repository.full_name;
+      const isLocked = !!currentRepoDetail.repository.locked;
       closeDeleteRepoModal();
+      let headers = {};
+      if (isLocked) {
+        const pwd = await promptUserPassword('🔒 Repository Bloccata', `Inserisci la password utente per spostare ${name} nel Cestino.`);
+        if (pwd === null) return;
+        headers['X-Vault-Password'] = pwd;
+      }
       try {
-        await apiFetch(`/api/repos/${repoId}?delete_files=${deleteFiles ? 'true' : 'false'}`, { method: 'DELETE' });
-        if (deleteFiles) {
-          showToast(`🗑 Repository ${name} e relativi file eliminati definitivamente.`, 'info');
-        } else {
-          showToast(`📦 Repository ${name} rimossa! I file restano accessibili in "🗄 Archivi Conservati".`, 'success');
-        }
+        await apiFetch(`/api/repos/${repoId}?delete_files=${deleteFiles ? 'true' : 'false'}`, { method: 'DELETE', headers });
+        showToast(`🗑️ ${name} spostata nel Cestino (recuperabile per 30 giorni).`, 'info');
         closeRepoDetail();
-        await refreshOverview();
+        await refreshAll();
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -3545,6 +3650,255 @@
     applyLanguageUI(currentLang);
     checkSession();
     loadSshStatus();
+
+    // --- PASSWORD PROMPT MODAL ---
+    let _pwdResolve = null;
+    function promptUserPassword(title, desc) {
+      return new Promise((resolve) => {
+        _pwdResolve = resolve;
+        document.getElementById('pwd-modal-title').textContent = title || '🔒 Conferma Password Utente';
+        document.getElementById('pwd-modal-desc').textContent = desc || 'Inserisci la password del tuo account per continuare.';
+        const inp = document.getElementById('pwd-modal-input');
+        inp.value = '';
+        document.getElementById('modal-password-prompt').classList.remove('hidden');
+        setTimeout(() => inp.focus(), 50);
+      });
+    }
+    function resolvePasswordPrompt(val) {
+      document.getElementById('modal-password-prompt').classList.add('hidden');
+      if (_pwdResolve) {
+        const fn = _pwdResolve;
+        _pwdResolve = null;
+        fn(val);
+      }
+    }
+    document.getElementById('form-password-prompt').addEventListener('submit', (e) => {
+      e.preventDefault();
+      resolvePasswordPrompt(document.getElementById('pwd-modal-input').value);
+    });
+
+    // --- UNREACHABLE / REMOVED GITHUB ALERTS ---
+    let _alertsShownThisSession = false;
+    let _currentUnreachableAlerts = [];
+
+    function handleUnreachableAlerts(alerts) {
+      _currentUnreachableAlerts = alerts || [];
+      if (!_alertsShownThisSession && _currentUnreachableAlerts.length > 0) {
+        _alertsShownThisSession = true;
+        renderUnreachableAlertsModal();
+        document.getElementById('modal-unreachable-alerts').classList.remove('hidden');
+      }
+    }
+
+    function renderUnreachableAlertsModal() {
+      const box = document.getElementById('unreachable-alerts-list');
+      if (!_currentUnreachableAlerts.length) {
+        closeUnreachableAlertsModal();
+        return;
+      }
+      box.innerHTML = _currentUnreachableAlerts.map(a => {
+        const badge = a.upstream_status === 'removed'
+          ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30">Rimossa / 404</span>'
+          : '<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30">Non raggiungibile</span>';
+        return `
+          <div class="p-3.5 rounded-xl bg-bg-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-mono text-sm font-semibold text-white truncate">${escapeHtml(a.full_name)}</span>
+                ${badge}
+              </div>
+              <div class="text-xs text-slate-400 mt-1 line-clamp-2">${escapeHtml(a.error_message || 'Repository non raggiungibile su GitHub.')}</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button onclick="lockRepoFromAlert(${a.id})"
+                class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-semibold text-amber-200 transition">
+                🔒 Blocca
+              </button>
+              <button onclick="dismissAlertRepo(${a.id})"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 transition">
+                Ignora
+              </button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function closeUnreachableAlertsModal() {
+      document.getElementById('modal-unreachable-alerts').classList.add('hidden');
+    }
+
+    async function lockRepoFromAlert(repoId) {
+      try {
+        await apiFetch(`/api/repos/${repoId}/lock`, { method: 'POST' });
+        _currentUnreachableAlerts = _currentUnreachableAlerts.filter(a => a.id !== repoId);
+        showToast('🔒 Repository bloccata! Ora richiede password per modifiche o eliminazione.', 'success');
+        renderUnreachableAlertsModal();
+        loadRepos();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    async function lockAllUnreachableAlerts() {
+      const ids = _currentUnreachableAlerts.map(a => a.id);
+      for (const id of ids) {
+        try { await apiFetch(`/api/repos/${id}/lock`, { method: 'POST' }); } catch {}
+      }
+      _currentUnreachableAlerts = [];
+      closeUnreachableAlertsModal();
+      showToast(`🔒 ${ids.length} repository bloccate con successo!`, 'success');
+      loadRepos();
+    }
+
+    async function dismissAlertRepo(repoId) {
+      try {
+        await apiFetch(`/api/repos/${repoId}/dismiss-alert`, { method: 'POST' });
+        _currentUnreachableAlerts = _currentUnreachableAlerts.filter(a => a.id !== repoId);
+        renderUnreachableAlertsModal();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    // --- REPO LOCK / UNLOCK ---
+    function updateDetailLockUI(isLocked) {
+      const btn = document.getElementById('btn-detail-lock');
+      const icon = document.getElementById('detail-lock-icon');
+      const lbl = document.getElementById('detail-lock-label');
+      if (!btn || !icon || !lbl) return;
+      if (isLocked) {
+        icon.textContent = '🔒';
+        lbl.textContent = 'Bloccata (Sblocca)';
+        btn.className = 'h-9 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-xs font-semibold text-amber-200 border border-amber-500/40 transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0';
+      } else {
+        icon.textContent = '🔓';
+        lbl.textContent = 'Blocca';
+        btn.className = 'h-9 px-3 rounded-xl bg-slate-800 hover:bg-indigo-500/20 text-xs font-medium text-slate-200 border border-slate-700 hover:border-indigo-500/40 transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0';
+      }
+    }
+
+    async function toggleLockCurrentRepo() {
+      if (!currentRepoDetail || currentRepoDetail.is_detached) return;
+      const repo = currentRepoDetail.repository;
+      if (repo.locked) {
+        const pwd = await promptUserPassword('🔓 Sblocca Repository', `Inserisci la password utente per sbloccare ${repo.full_name}.`);
+        if (pwd === null) return;
+        try {
+          await apiFetch(`/api/repos/${repo.id}/unlock`, {
+            method: 'POST',
+            body: JSON.stringify({ password: pwd }),
+          });
+          showToast(`🔓 ${repo.full_name} sbloccata.`, 'info');
+          await openRepoDetail(repo.id, true);
+          loadRepos();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      } else {
+        try {
+          await apiFetch(`/api/repos/${repo.id}/lock`, { method: 'POST' });
+          showToast(`🔒 ${repo.full_name} bloccata! Ora è richiesta la password per modificarla o eliminarla.`, 'success');
+          await openRepoDetail(repo.id, true);
+          loadRepos();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      }
+    }
+
+    // --- TRASH (CESTINO) ---
+    async function loadTrash() {
+      const box = document.getElementById('trash-list');
+      const btnEmpty = document.getElementById('btn-empty-trash');
+      try {
+        const items = await apiFetch('/api/trash');
+        if (btnEmpty) btnEmpty.classList.toggle('hidden', !items.length);
+        if (!items.length) {
+          box.innerHTML = `
+            <div class="bg-bg-900 border border-slate-800/80 rounded-2xl p-10 text-center">
+              <div class="text-3xl mb-2">🗑️</div>
+              <div class="text-sm font-semibold text-slate-200">Il cestino è vuoto</div>
+              <div class="text-xs text-slate-500 mt-1">Le repository eliminate appariranno qui e resteranno recuperabili per 30 giorni.</div>
+            </div>`;
+          return;
+        }
+        box.innerHTML = items.map(it => `
+          <div class="bg-bg-900 border border-slate-800/80 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-mono text-sm font-bold text-white">${escapeHtml(it.full_name)}</span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                  ⏳ ${it.days_remaining} giorn${it.days_remaining === 1 ? 'o' : 'i'} rimast${it.days_remaining === 1 ? 'o' : 'i'}
+                </span>
+                ${it.locked ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">🔒 Bloccata</span>' : ''}
+              </div>
+              <div class="text-xs text-slate-400 mt-1">
+                Eliminata il ${formatDate(it.trashed_at)} &bull; ${it.releases_count || 0} release &bull; ${formatBytes(it.repo_total_size || 0)}
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button onclick="restoreFromTrash(${it.id}, '${escapeHtml(it.full_name).replace(/'/g, "\'")}')"
+                class="h-9 px-3.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-xs font-semibold text-emerald-300 transition">
+                ♻️ Ripristina
+              </button>
+              <button onclick="permanentDeleteTrash(${it.id}, '${escapeHtml(it.full_name).replace(/'/g, "\'")}')"
+                class="h-9 px-3.5 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/40 text-xs font-semibold text-rose-300 transition">
+                💀 Elimina Definitivamente
+              </button>
+            </div>
+          </div>
+        `).join('');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    async function restoreFromTrash(repoId, name) {
+      try {
+        await apiFetch(`/api/trash/${repoId}/restore`, { method: 'POST' });
+        showToast(`♻️ ${name} ripristinata con successo!`, 'success');
+        await Promise.all([loadTrash(), refreshOverview(), loadRepos()]);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    async function permanentDeleteTrash(repoId, name) {
+      const pwd = await promptUserPassword(
+        '💀 Eliminazione Definitiva',
+        `Questa azione eliminerà definitivamente "${name}" e tutti i suoi file dal disco. Inserisci la password utente per confermare.`
+      );
+      if (pwd === null) return;
+      try {
+        await apiFetch(`/api/trash/${repoId}`, {
+          method: 'DELETE',
+          headers: { 'X-Vault-Password': pwd },
+        });
+        showToast(`💀 ${name} eliminata definitivamente dal disco.`, 'info');
+        await Promise.all([loadTrash(), refreshOverview()]);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    async function emptyTrash() {
+      const pwd = await promptUserPassword(
+        '💀 Svuota Cestino',
+        'Tutte le repository nel cestino e i relativi file verranno eliminati definitivamente dal disco. Inserisci la password utente per confermare.'
+      );
+      if (pwd === null) return;
+      try {
+        const res = await apiFetch('/api/trash/empty', {
+          method: 'POST',
+          body: JSON.stringify({ password: pwd }),
+        });
+        showToast(`💀 Cestino svuotato (${res.deleted || 0} repository eliminate definitivamente).`, 'info');
+        await Promise.all([loadTrash(), refreshOverview()]);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
   </script>
+
 </body>
 </html>

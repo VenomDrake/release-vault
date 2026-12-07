@@ -60,6 +60,35 @@ class DownloadPausedException(Exception):
 def hash_password(password: str, salt: str = "gh-vault-salt-2026") -> str:
     return hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
 
+TRASH_RETENTION_DAYS = 30
+
+def verify_user_password(password: Optional[str]) -> bool:
+    if not password:
+        return False
+    cfg = get_settings_dict()
+    expected_hash = cfg.get("auth_password_hash", hash_password("admin"))
+    return hash_password(password) == expected_hash
+
+def get_password_from_request(request: Optional[Request], query_password: Optional[str] = None, body_password: Optional[str] = None) -> Optional[str]:
+    if body_password:
+        return body_password
+    if query_password:
+        return query_password
+    if request is not None:
+        hdr = request.headers.get("X-Vault-Password") or request.headers.get("x-vault-password")
+        if hdr:
+            return hdr
+    return None
+
+def require_user_password(password: Optional[str], detail: str = "Password utente non valida o mancante.") -> None:
+    if not verify_user_password(password):
+        raise HTTPException(status_code=403, detail=detail, headers={"X-Password-Required": "1"})
+
+def require_password_if_locked(repo: sqlite3.Row | Dict[str, Any], password: Optional[str]) -> None:
+    is_locked = bool(repo["locked"]) if "locked" in repo.keys() else False
+    if is_locked:
+        require_user_password(password, "Repository bloccata: inserisci la password utente per procedere.")
+
 
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
@@ -163,6 +192,11 @@ def init_db() -> None:
             ("nexus_game_name", "TEXT DEFAULT ''"),
             ("paused", "INTEGER DEFAULT 0"),
             ("only_latest", "INTEGER DEFAULT 0"),
+            ("locked", "INTEGER DEFAULT 0"),
+            ("upstream_status", "TEXT DEFAULT 'ok'"),
+            ("upstream_alert_dismissed", "INTEGER DEFAULT 0"),
+            ("upstream_notified_at", "TEXT DEFAULT ''"),
+            ("trashed_at", "TEXT DEFAULT NULL"),
         ]
         for col_name, col_def in new_cols:
             if col_name not in existing_cols:
@@ -203,7 +237,7 @@ def init_db() -> None:
     gp_row = conn.execute("SELECT value FROM settings WHERE key='global_sync_paused'").fetchone()
     GLOBAL_PAUSED = bool(gp_row and gp_row["value"] == "1")
     PAUSED_REPOS = {
-        r["id"] for r in conn.execute("SELECT id FROM repositories WHERE paused=1").fetchall()
+        r["id"] for r in conn.execute("SELECT id FROM repositories WHERE paused=1 AND trashed_at IS NULL").fetchall()
     }
     conn.close()
 
@@ -680,6 +714,76 @@ async def send_notifications(
         except Exception as e:
             log_activity(f"Errore invio Email SMTP: {e}", repo_full_name, "error")
 
+
+async def send_upstream_alert_notification(
+    repo_id: int,
+    repo_full_name: str,
+    upstream_status: str,
+    error_message: str,
+) -> None:
+    cfg = get_settings_dict()
+    tg_token = cfg.get("telegram_bot_token", "").strip()
+    tg_chat = cfg.get("telegram_chat_id", "").strip()
+    if not tg_token or not tg_chat:
+        return
+    try:
+        status_label = "rimossa o non più trovata su GitHub" if upstream_status == "removed" else "non raggiungibile su GitHub"
+        safe_repo = html_lib.escape(repo_full_name)
+        safe_err = html_lib.escape((error_message or "")[:250])
+        text = (
+            f"⚠️ <b>Attenzione: Repository {status_label}</b>\n\n"
+            f"📦 <b>Progetto:</b> <code>{safe_repo}</code>\n"
+            f"❗ <b>Dettaglio:</b> {safe_err}\n\n"
+            f"🔒 Vuoi <b>bloccare</b> questa repository?\n"
+            f"<i>Se bloccata, per eliminarla o modificarla sarà richiesta la password utente così da evitare eliminazioni accidentali.</i>"
+        )
+        reply_markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔒 Blocca Repository", "callback_data": f"lock_repo:{repo_id}"},
+                    {"text": "🔕 Ignora", "callback_data": f"dismiss_alert:{repo_id}"},
+                ]
+            ]
+        }
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            await client.post(
+                f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                json={
+                    "chat_id": tg_chat,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": reply_markup,
+                },
+            )
+    except Exception as e:
+        log_activity(f"Errore invio alert Telegram upstream per {repo_full_name}: {e}", repo_full_name, "error")
+
+def cleanup_expired_trash() -> int:
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM repositories WHERE trashed_at IS NOT NULL").fetchall()
+    now = datetime.now(timezone.utc)
+    deleted_count = 0
+    for repo in rows:
+        try:
+            t_dt = datetime.fromisoformat(repo["trashed_at"])
+            if t_dt.tzinfo is None:
+                t_dt = t_dt.replace(tzinfo=timezone.utc)
+            if (now - t_dt).total_seconds() >= TRASH_RETENTION_DAYS * 86400:
+                repo_folder = ARCHIVE_DIR / get_repo_folder_name(repo)
+                with conn:
+                    conn.execute("DELETE FROM repositories WHERE id=?", (repo["id"],))
+                if repo_folder.exists():
+                    shutil.rmtree(repo_folder, ignore_errors=True)
+                log_activity(
+                    f"🗑️ Cestino: eliminata definitivamente {repo['full_name']} (trascorsi {TRASH_RETENTION_DAYS} giorni).",
+                    repo["full_name"],
+                    "warning",
+                )
+                deleted_count += 1
+        except Exception as e:
+            logger.warning(f"Errore pulizia cestino per repo {repo['id']}: {e}")
+    conn.close()
+    return deleted_count
 
 def write_release_disk_metadata(release_row: sqlite3.Row, repo_row: sqlite3.Row, assets_list: List[sqlite3.Row]) -> None:
     folder = Path(release_row["folder_path"])
@@ -1217,7 +1321,7 @@ async def sync_nexus_mod_releases(repo_id: int, is_initial: bool = False) -> Dic
         is_paused = (repo_id in PAUSED_REPOS) or bool(repo["paused"])
         new_status = "paused" if is_paused else ("downloading" if (releases_to_queue and not GLOBAL_PAUSED) else "idle")
         conn.execute(
-            "UPDATE repositories SET last_checked_at=?, status=?, error_message='' WHERE id=?",
+            "UPDATE repositories SET last_checked_at=?, status=?, error_message='', upstream_status='ok', upstream_alert_dismissed=0, upstream_notified_at='' WHERE id=?",
             (now_iso, new_status, repo_id),
         )
     conn.close()
@@ -1420,8 +1524,8 @@ async def sync_repository_releases(repo_id: int, is_initial: bool = False) -> Di
                     headers=headers,
                     params={"per_page": 100, "page": page},
                 )
-                if resp.status_code == 404:
-                    raise RuntimeError(f"Repository {full_name} non trovato o privato (aggiungi un GitHub Token se privato).")
+                if resp.status_code in (404, 410, 451):
+                    raise RuntimeError(f"Repository {full_name} rimossa, non trovata o privata su GitHub (HTTP {resp.status_code}).")
                 if resp.status_code == 403 and "rate limit" in resp.text.lower():
                     rate_limited = True
                     break
@@ -1478,13 +1582,26 @@ async def sync_repository_releases(repo_id: int, is_initial: bool = False) -> Di
                 )
     except Exception as e:
         err_msg = str(e)
+        low_err = err_msg.lower()
+        is_removed = any(k in low_err for k in ("404", "410", "451", "non trovato", "non trovata", "rimossa", "not found"))
+        u_status = "removed" if is_removed else "unreachable"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        should_notify = (not bool(repo["locked"])) and (not (repo["upstream_notified_at"] or "").strip())
         conn = get_db()
         with conn:
-            conn.execute(
-                "UPDATE repositories SET status='error', error_message=?, last_checked_at=? WHERE id=?",
-                (err_msg, datetime.now(timezone.utc).isoformat(), repo_id),
-            )
+            if should_notify:
+                conn.execute(
+                    "UPDATE repositories SET status='error', error_message=?, last_checked_at=?, upstream_status=?, upstream_alert_dismissed=0, upstream_notified_at=? WHERE id=?",
+                    (err_msg, now_iso, u_status, now_iso, repo_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE repositories SET status='error', error_message=?, last_checked_at=?, upstream_status=? WHERE id=?",
+                    (err_msg, now_iso, u_status, repo_id),
+                )
         conn.close()
+        if should_notify:
+            asyncio.create_task(send_upstream_alert_notification(repo_id, full_name, u_status, err_msg))
         log_activity(f"Errore controllo {full_name}: {err_msg}", full_name, "error")
         raise
 
@@ -1631,7 +1748,7 @@ async def sync_repository_releases(repo_id: int, is_initial: bool = False) -> Di
         is_paused = (repo_id in PAUSED_REPOS) or bool(repo["paused"])
         new_status = "paused" if is_paused else ("downloading" if (releases_to_queue and not GLOBAL_PAUSED) else "idle")
         conn.execute(
-            "UPDATE repositories SET last_checked_at=?, status=?, error_message='' WHERE id=?",
+            "UPDATE repositories SET last_checked_at=?, status=?, error_message='', upstream_status='ok', upstream_alert_dismissed=0, upstream_notified_at='' WHERE id=?",
             (now_iso, new_status, repo_id),
         )
     conn.close()
@@ -1665,7 +1782,7 @@ async def check_all_repositories() -> Dict[str, Any]:
     async with CHECK_LOCK:
         LAST_CHECK_TIME = datetime.now(timezone.utc).isoformat()
         conn = get_db()
-        repos = conn.execute("SELECT id, full_name, COALESCE(paused, 0) as paused FROM repositories ORDER BY id ASC").fetchall()
+        repos = conn.execute("SELECT id, full_name, COALESCE(paused, 0) as paused FROM repositories WHERE trashed_at IS NULL ORDER BY id ASC").fetchall()
         conn.close()
 
         total_queued = 0
@@ -1686,7 +1803,7 @@ async def check_all_repositories() -> Dict[str, Any]:
 def backfill_empty_repo_tags() -> None:
     conn = get_db()
     existing_cats = get_existing_categories()
-    rows = conn.execute("SELECT id, owner, name, description, tags, provider, nexus_game_name FROM repositories").fetchall()
+    rows = conn.execute("SELECT id, owner, name, description, tags, provider, nexus_game_name FROM repositories WHERE trashed_at IS NULL").fetchall()
     with conn:
         for r in rows:
             if not (r["tags"] or "").strip():
@@ -1722,6 +1839,10 @@ async def periodic_scheduler() -> None:
         next_ts = time.time() + (interval_min * 60)
         NEXT_CHECK_TIME = datetime.fromtimestamp(next_ts, tz=timezone.utc).isoformat()
         await asyncio.sleep(interval_min * 60)
+        try:
+            cleanup_expired_trash()
+        except Exception as e:
+            logger.error(f"Trash cleanup error: {e}")
         if not GLOBAL_PAUSED:
             try:
                 await check_all_repositories()
@@ -1732,6 +1853,7 @@ async def periodic_scheduler() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    cleanup_expired_trash()
     backfill_empty_repo_tags()
     workers = [asyncio.create_task(download_worker()) for _ in range(2)]
     scheduler_task = asyncio.create_task(periodic_scheduler())
@@ -1785,6 +1907,10 @@ class UpdateRepoRequest(BaseModel):
     download_source: bool = True
     only_latest: bool = False
     asset_filter: str = ""
+    password: Optional[str] = None
+
+class PasswordRequest(BaseModel):
+    password: str = ""
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -2025,8 +2151,23 @@ async def api_inspect_source(repo: str = Query(...)):
 @app.get("/api/overview", dependencies=[Depends(require_auth)])
 async def api_overview():
     conn = get_db()
-    repos_count = conn.execute("SELECT COUNT(*) as c FROM repositories").fetchone()["c"]
-    paused_repos_count = conn.execute("SELECT COUNT(*) as c FROM repositories WHERE COALESCE(paused, 0)=1").fetchone()["c"]
+    repos_count = conn.execute("SELECT COUNT(*) as c FROM repositories WHERE trashed_at IS NULL").fetchone()["c"]
+    paused_repos_count = conn.execute("SELECT COUNT(*) as c FROM repositories WHERE trashed_at IS NULL AND COALESCE(paused, 0)=1").fetchone()["c"]
+    trash_count = conn.execute("SELECT COUNT(*) as c FROM repositories WHERE trashed_at IS NOT NULL").fetchone()["c"]
+    unreachable_alerts = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT id, full_name, owner, name, provider, upstream_status, error_message, last_checked_at
+            FROM repositories
+            WHERE trashed_at IS NULL
+              AND COALESCE(upstream_status, 'ok') IN ('removed', 'unreachable')
+              AND COALESCE(locked, 0) = 0
+              AND COALESCE(upstream_alert_dismissed, 0) = 0
+            ORDER BY last_checked_at DESC
+            """
+        ).fetchall()
+    ]
     releases_count = conn.execute("SELECT COUNT(*) as c FROM releases WHERE status='completed'").fetchone()["c"]
     total_releases = conn.execute("SELECT COUNT(*) as c FROM releases").fetchone()["c"]
     assets_count = conn.execute("SELECT COUNT(*) as c FROM assets WHERE status='completed'").fetchone()["c"]
@@ -2043,6 +2184,8 @@ async def api_overview():
     return {
         "repositories_count": repos_count,
         "paused_repos_count": paused_repos_count,
+        "trash_count": trash_count,
+        "unreachable_alerts": unreachable_alerts,
         "global_paused": GLOBAL_PAUSED,
         "completed_releases": releases_count,
         "total_releases": total_releases,
@@ -2136,6 +2279,7 @@ async def api_list_repos():
                (SELECT published_at FROM releases WHERE repo_id = r.id ORDER BY published_at DESC LIMIT 1) as latest_published_at
         FROM repositories r
         LEFT JOIN releases rel ON rel.repo_id = r.id
+        WHERE r.trashed_at IS NULL
         GROUP BY r.id
         ORDER BY COALESCE(latest_published_at, r.created_at) DESC
         """
@@ -2334,12 +2478,17 @@ async def api_add_repo(req: AddRepoRequest):
 
 
 @app.put("/api/repos/{repo_id}", dependencies=[Depends(require_auth)])
-async def api_update_repo(repo_id: int, req: UpdateRepoRequest):
+async def api_update_repo(repo_id: int, req: UpdateRepoRequest, request: Request):
     conn = get_db()
-    repo = conn.execute("SELECT * FROM repositories WHERE id=?", (repo_id,)).fetchone()
+    repo = conn.execute("SELECT * FROM repositories WHERE id=? AND trashed_at IS NULL", (repo_id,)).fetchone()
     if not repo:
         conn.close()
         raise HTTPException(status_code=404, detail="Repository non trovato")
+    try:
+        require_password_if_locked(repo, get_password_from_request(request, body_password=req.password))
+    except HTTPException:
+        conn.close()
+        raise
 
     final_tags = req.tags.strip()
     if not final_tags:
@@ -2394,12 +2543,17 @@ def get_repo_folder_name(repo: sqlite3.Row | Dict[str, Any]) -> str:
 
 
 @app.post("/api/repos/{repo_id}/purge-data", dependencies=[Depends(require_auth)])
-async def api_purge_repo_data(repo_id: int, resync: bool = Query(True)):
+async def api_purge_repo_data(repo_id: int, request: Request, resync: bool = Query(True), password: Optional[str] = Query(None)):
     conn = get_db()
-    repo = conn.execute("SELECT * FROM repositories WHERE id=?", (repo_id,)).fetchone()
+    repo = conn.execute("SELECT * FROM repositories WHERE id=? AND trashed_at IS NULL", (repo_id,)).fetchone()
     if not repo:
         conn.close()
         raise HTTPException(status_code=404, detail="Repository non trovato")
+    try:
+        require_password_if_locked(repo, get_password_from_request(request, query_password=password))
+    except HTTPException:
+        conn.close()
+        raise
 
     # 1. Pause repo immediately to interrupt any active chunk download
     PAUSED_REPOS.add(repo_id)
@@ -2447,72 +2601,204 @@ async def api_purge_repo_data(repo_id: int, resync: bool = Query(True)):
 
 
 @app.delete("/api/repos/{repo_id}", dependencies=[Depends(require_auth)])
-async def api_delete_repo(repo_id: int, delete_files: bool = Query(True)):
+async def api_delete_repo(repo_id: int, request: Request, delete_files: bool = Query(True), password: Optional[str] = Query(None)):
     conn = get_db()
-    repo = conn.execute("SELECT * FROM repositories WHERE id=?", (repo_id,)).fetchone()
+    repo = conn.execute("SELECT * FROM repositories WHERE id=? AND trashed_at IS NULL", (repo_id,)).fetchone()
     if not repo:
         conn.close()
         raise HTTPException(status_code=404, detail="Repository non trovato")
 
+    try:
+        require_password_if_locked(repo, get_password_from_request(request, query_password=password))
+    except HTTPException:
+        conn.close()
+        raise
+
     PAUSED_REPOS.add(repo_id)
-    rel_rows = conn.execute("SELECT * FROM releases WHERE repo_id=?", (repo_id,)).fetchall()
+    rel_rows = conn.execute("SELECT id FROM releases WHERE repo_id=?", (repo_id,)).fetchall()
     for r in rel_rows:
         QUEUED_RELEASES.discard(r["id"])
 
     if any(d.get("repo_id") == repo_id for d in ACTIVE_DOWNLOADS.values()):
         await asyncio.sleep(0.35)
 
-    repo_folder_name = get_repo_folder_name(repo)
-    repo_folder = ARCHIVE_DIR / repo_folder_name
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with conn:
+        conn.execute(
+            "UPDATE repositories SET trashed_at=?, paused=1, status='trashed' WHERE id=?",
+            (now_iso, repo_id),
+        )
+    conn.close()
 
-    if not delete_files and repo_folder.exists():
-        # Snapshot repository info and release metadata on disk before removing from DB
+    log_activity(
+        f"🗑️ Spostata nel Cestino {repo['full_name']} (recuperabile per {TRASH_RETENTION_DAYS} giorni)",
+        repo["full_name"],
+        "warning",
+    )
+    return {"ok": True, "trashed": True, "retention_days": TRASH_RETENTION_DAYS}
+
+
+@app.get("/api/repos/unreachable-alerts", dependencies=[Depends(require_auth)])
+async def api_unreachable_alerts():
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT id, full_name, owner, name, provider, upstream_status, error_message, last_checked_at
+        FROM repositories
+        WHERE trashed_at IS NULL
+          AND COALESCE(upstream_status, 'ok') IN ('removed', 'unreachable')
+          AND COALESCE(locked, 0) = 0
+          AND COALESCE(upstream_alert_dismissed, 0) = 0
+        ORDER BY last_checked_at DESC
+        """
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/repos/{repo_id}/lock", dependencies=[Depends(require_auth)])
+async def api_lock_repo(repo_id: int):
+    conn = get_db()
+    repo = conn.execute("SELECT * FROM repositories WHERE id=? AND trashed_at IS NULL", (repo_id,)).fetchone()
+    if not repo:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Repository non trovato")
+    with conn:
+        conn.execute("UPDATE repositories SET locked=1, upstream_alert_dismissed=1 WHERE id=?", (repo_id,))
+    conn.close()
+    log_activity(f"🔒 Repository bloccata: {repo['full_name']} (protetta da password)", repo["full_name"], "info")
+    return {"ok": True, "repo_id": repo_id, "locked": True}
+
+
+@app.post("/api/repos/{repo_id}/unlock", dependencies=[Depends(require_auth)])
+async def api_unlock_repo(repo_id: int, req: PasswordRequest, request: Request):
+    conn = get_db()
+    repo = conn.execute("SELECT * FROM repositories WHERE id=? AND trashed_at IS NULL", (repo_id,)).fetchone()
+    if not repo:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Repository non trovato")
+    try:
+        require_user_password(
+            get_password_from_request(request, body_password=req.password),
+            "Password utente non valida: impossibile sbloccare la repository.",
+        )
+    except HTTPException:
+        conn.close()
+        raise
+    with conn:
+        conn.execute("UPDATE repositories SET locked=0 WHERE id=?", (repo_id,))
+    conn.close()
+    log_activity(f"🔓 Repository sbloccata: {repo['full_name']}", repo["full_name"], "warning")
+    return {"ok": True, "repo_id": repo_id, "locked": False}
+
+
+@app.post("/api/repos/{repo_id}/dismiss-alert", dependencies=[Depends(require_auth)])
+async def api_dismiss_upstream_alert(repo_id: int):
+    conn = get_db()
+    repo = conn.execute("SELECT id FROM repositories WHERE id=?", (repo_id,)).fetchone()
+    if not repo:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Repository non trovato")
+    with conn:
+        conn.execute("UPDATE repositories SET upstream_alert_dismissed=1 WHERE id=?", (repo_id,))
+    conn.close()
+    return {"ok": True, "repo_id": repo_id}
+
+
+@app.get("/api/trash", dependencies=[Depends(require_auth)])
+async def api_list_trash():
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT r.*,
+               COUNT(DISTINCT rel.id) as releases_count,
+               COALESCE(SUM(rel.total_size), 0) as repo_total_size
+        FROM repositories r
+        LEFT JOIN releases rel ON rel.repo_id = r.id
+        WHERE r.trashed_at IS NOT NULL
+        GROUP BY r.id
+        ORDER BY r.trashed_at DESC
+        """
+    ).fetchall()
+    conn.close()
+    now = datetime.now(timezone.utc)
+    result = []
+    for r in rows:
+        item = dict(r)
+        days_remaining = TRASH_RETENTION_DAYS
         try:
-            for rel in rel_rows:
-                assets_rows = conn.execute(
-                    "SELECT * FROM assets WHERE release_id=? ORDER BY id ASC", (rel["id"],)
-                ).fetchall()
-                completed_assets = [a for a in assets_rows if a["status"] == "completed" and Path(a["local_path"]).exists()]
-                rel_dir = Path(rel["folder_path"])
-                if completed_assets:
-                    write_release_disk_metadata(rel, repo, completed_assets)
-                else:
-                    # Clean up empty release directory that had no downloaded files
-                    if rel_dir.exists():
-                        shutil.rmtree(rel_dir, ignore_errors=True)
+            t_dt = datetime.fromisoformat(r["trashed_at"])
+            if t_dt.tzinfo is None:
+                t_dt = t_dt.replace(tzinfo=timezone.utc)
+            elapsed_days = (now - t_dt).total_seconds() / 86400.0
+            days_remaining = max(0, int(TRASH_RETENTION_DAYS - elapsed_days + 0.999))
+        except Exception:
+            pass
+        item["days_remaining"] = days_remaining
+        result.append(item)
+    return result
 
-            repo_info_path = repo_folder / "vault-repo-info.json"
-            repo_info_data = {
-                "folder_name": repo_folder_name,
-                "provider": repo["provider"] or "github",
-                "owner": repo["owner"],
-                "name": repo["name"],
-                "full_name": repo["full_name"],
-                "description": repo["description"] or "",
-                "category": repo["category"] or "Generale",
-                "tags": repo["tags"] or "",
-                "html_url": repo["html_url"] or "",
-                "avatar_url": repo["avatar_url"] or "",
-                "deleted_at": datetime.now(timezone.utc).isoformat(),
-            }
-            repo_info_path.write_text(json.dumps(repo_info_data, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception as e:
-            logger.warning(f"Error writing snapshot metadata before repo deletion: {e}")
 
+@app.post("/api/trash/{repo_id}/restore", dependencies=[Depends(require_auth)])
+async def api_restore_from_trash(repo_id: int):
+    conn = get_db()
+    repo = conn.execute("SELECT * FROM repositories WHERE id=? AND trashed_at IS NOT NULL", (repo_id,)).fetchone()
+    if not repo:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Repository non trovata nel cestino")
+    with conn:
+        conn.execute(
+            "UPDATE repositories SET trashed_at=NULL, paused=0, status='idle' WHERE id=?",
+            (repo_id,),
+        )
+    conn.close()
+    PAUSED_REPOS.discard(repo_id)
+    log_activity(f"♻️ Ripristinata dal Cestino: {repo['full_name']}", repo["full_name"], "info")
+    return {"ok": True, "repo_id": repo_id}
+
+
+@app.delete("/api/trash/{repo_id}", dependencies=[Depends(require_auth)])
+async def api_permanent_delete_trash(repo_id: int, request: Request, password: Optional[str] = Query(None)):
+    require_user_password(
+        get_password_from_request(request, query_password=password),
+        "Password utente obbligatoria per eliminare definitivamente dal cestino.",
+    )
+    conn = get_db()
+    repo = conn.execute("SELECT * FROM repositories WHERE id=? AND trashed_at IS NOT NULL", (repo_id,)).fetchone()
+    if not repo:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Repository non trovata nel cestino")
+    repo_folder = ARCHIVE_DIR / get_repo_folder_name(repo)
     with conn:
         conn.execute("DELETE FROM repositories WHERE id=?", (repo_id,))
     conn.close()
     PAUSED_REPOS.discard(repo_id)
-
-    if delete_files and repo_folder.exists():
+    if repo_folder.exists():
         shutil.rmtree(repo_folder, ignore_errors=True)
+    log_activity(f"💀 Eliminata definitivamente dal Cestino: {repo['full_name']}", repo["full_name"], "warning")
+    return {"ok": True, "repo_id": repo_id}
 
-    log_activity(
-        f"Rimosso progetto {repo['full_name']} ({'file eliminati dal disco' if delete_files else 'file conservati nell archivio locale'})",
-        repo["full_name"],
-        "warning",
+
+@app.post("/api/trash/empty", dependencies=[Depends(require_auth)])
+async def api_empty_trash(req: PasswordRequest, request: Request):
+    require_user_password(
+        get_password_from_request(request, body_password=req.password),
+        "Password utente obbligatoria per svuotare il cestino.",
     )
-    return {"ok": True, "deleted_files": delete_files}
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM repositories WHERE trashed_at IS NOT NULL").fetchall()
+    deleted = 0
+    for repo in rows:
+        repo_folder = ARCHIVE_DIR / get_repo_folder_name(repo)
+        with conn:
+            conn.execute("DELETE FROM repositories WHERE id=?", (repo["id"],))
+        PAUSED_REPOS.discard(repo["id"])
+        if repo_folder.exists():
+            shutil.rmtree(repo_folder, ignore_errors=True)
+        deleted += 1
+    conn.close()
+    log_activity(f"💀 Cestino svuotato definitivamente ({deleted} repository rimosse).", "SYSTEM", "warning")
+    return {"ok": True, "deleted": deleted}
 
 
 def scan_detached_archive_folder(repo_dir: Path) -> Optional[Dict[str, Any]]:
@@ -2830,12 +3116,19 @@ async def api_retry_release(release_id: int):
 
 
 @app.delete("/api/releases/{release_id}", dependencies=[Depends(require_auth)])
-async def api_delete_release(release_id: int):
+async def api_delete_release(release_id: int, request: Request, password: Optional[str] = Query(None)):
     conn = get_db()
     rel = conn.execute("SELECT * FROM releases WHERE id=?", (release_id,)).fetchone()
     if not rel:
         conn.close()
         raise HTTPException(status_code=404, detail="Release non trovata")
+    parent_repo = conn.execute("SELECT * FROM repositories WHERE id=?", (rel["repo_id"],)).fetchone()
+    if parent_repo:
+        try:
+            require_password_if_locked(parent_repo, get_password_from_request(request, query_password=password))
+        except HTTPException:
+            conn.close()
+            raise
     folder = Path(rel["folder_path"])
     with conn:
         conn.execute("DELETE FROM releases WHERE id=?", (release_id,))
